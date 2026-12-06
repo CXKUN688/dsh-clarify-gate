@@ -1,0 +1,8 @@
+- insert:
+    - id: clarify-gate
+      name: dsh-clarify-gate
+      config:
+        mode: soft-guard
+        maxBlocksPerTurn: 1
+        promptSection: true
+        requireOnIrreversible: true

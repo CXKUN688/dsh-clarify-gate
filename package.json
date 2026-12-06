@@ -1,0 +1,53 @@
+{
+  "name": "dsh-clarify-gate",
+  "version": "0.1.0",
+  "description": "Makes a DSH agent ask before guessing when the goal is ambiguous: a soft prompt protocol plus a hard tool gate that only blocks side-effecting actions.",
+  "type": "module",
+  "license": "MIT",
+  "author": "CXKUN688",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CXKUN688/dsh-clarify-gate.git"
+  },
+  "homepage": "https://github.com/CXKUN688/dsh-clarify-gate#readme",
+  "bugs": {
+    "url": "https://github.com/CXKUN688/dsh-clarify-gate/issues"
+  },
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "agent",
+    "clarify",
+    "prompt-engineering",
+    "tool-gate",
+    "guardrail"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "LICENSE",
+    "README.md",
+    "docs/DESIGN.md"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Clarify Gate",
+    "description": "Asks first when the goal is ambiguous instead of guessing a direction; read-only recon stays unrestricted."
+  }
+}
