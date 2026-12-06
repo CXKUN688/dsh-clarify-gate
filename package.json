@@ -1,6 +1,6 @@
 {
   "name": "dsh-clarify-gate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Makes a DSH agent ask before guessing when the goal is ambiguous: a soft prompt protocol plus a hard tool gate that only blocks side-effecting actions.",
   "type": "module",
   "license": "MIT",
@@ -25,6 +25,9 @@
     "tool-gate",
     "guardrail"
   ],
+  "scripts": {
+    "test": "node test/gate.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -38,8 +41,10 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "test/gate.test.mjs",
     "LICENSE",
     "README.md",
+    "README.zh.md",
     "docs/DESIGN.md"
   ],
   "dsh": {

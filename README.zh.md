@@ -97,6 +97,27 @@ plugin_manager action=install_bundle target=/abs/path/to/dsh-clarify-gate
 
 **明确信号**（命中 −2）：路径、命令、标识符或版本号、明确的验收标准。
 
+### 上下文豁免
+
+短回复不等于含糊。三种情况直接绕过全部信号：
+
+- **answer-to-question** —— 上一轮刚问过用户，这一轮是回答
+- **numbered-pick** —— `改123`、`1和2`，引用 agent 刚列出的编号清单
+- **continuation** —— `继续`、`接着做`，但只在上一轮确实建立了明确任务时成立
+
+没有这三条，`继续` 会被永久拦住，而且闸门会在自己每次提问后反问用户 —— 那比不加还糟。
+
+### 动作级放行
+
+`pwsh` / `bash` 不再整体拉黑。一条命令只有在 `&&` / `||` / `;` 的**每一段**都匹配只读模式、且全文没有写操作或重定向时，才算只读：
+
+```
+git status · gh auth status · Get-ChildItem · cat · rg
+npm view X · node --version · whoami
+```
+
+被拦的：`rm`、`npm install`、`git push`、`Set-Content`、`> file`，以及 `git status && npm install`（一段有写操作就毒化整条链）。重定向判定前会先剥掉 `2>&1`，所以它不算写。
+
 | 输入 | 判定 | 原因 |
 |---|---|---|
 | `优化一下` | very-vague (3) | 有动词没宾语 |
@@ -123,14 +144,22 @@ plugin_manager action=install_bundle target=/abs/path/to/dsh-clarify-gate
 - [ ] `/gate off|soft|hard|why` 斜杠命令
 - [ ] 用 `sessionProjections` 承载状态，重启后免重放
 
+## 测试
+
+```bash
+npm test
+```
+
+50 条断言，不用测试框架 —— 原生 `node:assert`。覆盖基础语料、三条上下文豁免、只读 shell 分类器（含复合命令与重定向）、以及生成的提问参数。
+
 ## 已验证
 
 | 项 | 状态 |
 |---|---|
 | bundle 安装 | `application: applied`，无 warning |
 | L1 提示词注入 | 已确认出现在组装后的 system prompt 中 |
-| `assess()` 语料 | 15/15 |
-| L3 硬门控 | 代码路径已就位；实际拦截取决于回合状态与 `maxBlocksPerTurn` |
+| L3 硬门控 | **已实测** —— 开发过程中它拦下了 agent 自己的 `write` 调用 |
+| `assess()` + 分类器 | 50/50 断言（`npm test`） |
 | 前端提示条 | 已注册到 `conversation.composer.dock`；并非所有宿主版本都验证过渲染 |
 
 ## 许可证

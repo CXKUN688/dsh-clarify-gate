@@ -108,6 +108,27 @@ Override the plugin row in the profile's `cordis.patch.yml`:
 
 **Clear signals** (−2 each match): a path, a command, an identifier/version, or an explicit acceptance criterion.
 
+### Context exemptions
+
+Short replies are not automatically vague. Three cases bypass the signals entirely:
+
+- **answer-to-question** — the previous turn asked the user something, so this turn is the answer
+- **numbered-pick** — `改123`, `1和2`: a reference to a numbered list the agent just produced
+- **continuation** — `继续`, `接着做`, `go on`, but only when the previous turn established a clear task
+
+Without these, `继续` would be blocked forever, and the gate would interrogate you after every question it asked — worse than not having it at all.
+
+### Action-level allowlist
+
+`pwsh` and `bash` are not blanket-blocked. A command counts as read-only when **every segment** of a `&&` / `||` / `;` chain matches a read-only pattern and no write operation or redirect appears anywhere:
+
+```
+git status · gh auth status · Get-ChildItem · cat · rg
+npm view X · node --version · whoami
+```
+
+Blocked: `rm`, `npm install`, `git push`, `Set-Content`, `> file`, and `git status && npm install` (one write segment poisons the whole chain). `2>&1` is stripped before the redirect check, so it never reads as a write.
+
 | Input | Verdict | Why |
 |---|---|---|
 | `优化一下` | very-vague (3) | verb, no object |
@@ -134,14 +155,22 @@ A 15-case labeled corpus ships in the design notes; the current build scores 15/
 - [ ] `/gate off|soft|hard|why` slash command
 - [ ] `sessionProjections`-backed state so the gate survives restarts without refolding
 
+## Testing
+
+```bash
+npm test
+```
+
+50 assertions, no test framework — plain `node:assert`. Covers the base corpus, all three context exemptions, the read-only shell classifier (chains and redirects included), and the generated question payloads.
+
 ## Verified
 
 | Item | Status |
 |---|---|
 | Bundle install | `application: applied`, no warnings |
 | L1 prompt injection | confirmed present in the assembled system prompt |
-| `assess()` corpus | 15/15 |
-| L3 hard gate | code path wired; live denial depends on `maxBlocksPerTurn` and turn state |
+| L3 hard gate | **observed live** — the gate denied the agent's own `write` call during development |
+| `assess()` + classifier | 50/50 assertions (`npm test`) |
 | Client badge | registered on `conversation.composer.dock`; rendering not verified in every host build |
 
 ## License
