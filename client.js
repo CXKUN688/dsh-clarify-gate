@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
         h(
           'span',
           { key: 'txt', style: S.text },
-          '澄清闸门 · 目标不明时先问 · 回复「直接做」可跳过',
+          '目标还不明确时，先问清楚再继续',
         ),
         h(
           'button',

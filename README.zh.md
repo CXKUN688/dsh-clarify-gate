@@ -1,5 +1,8 @@
 # dsh-clarify-gate · 澄清闸门
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![test](https://github.com/CXKUN688/dsh-clarify-gate/actions/workflows/test.yml/badge.svg)](https://github.com/CXKUN688/dsh-clarify-gate/actions/workflows/test.yml)
+
 > 让 DSH 的 agent 在目标不明确时先问，而不是脑补一个方向埋头做完。
 > 只拦真正会让你返工的那一类动作。
 
@@ -19,25 +22,19 @@
 
 真正的解药范围很窄：**只在"猜错比问一句更贵"的分叉点上停下来。**
 
-## 三层机制
+## 日常怎么用
 
-| 层 | 实现 | 作用 |
-|---|---|---|
-| **L1 提示词** | `agent.ctx.systemPrompt.section('clarify-gate')` | 一段短协议：五要素检查、什么算"清楚"、提问怎么措辞 |
-| **L2 实时状态** | 同一个 section，文本动态 | 追加 `状态：待澄清 · 缺口：… · 剩余拦截额度 N` |
-| **L3 硬门控** | `tools/pre-execute` 瀑布 | 目标含糊时对有副作用的调用返回 `deny`，拒绝理由当作指令回灌给模型 |
+插件先结合上文和附件理解任务，允许读文件、搜代码和查资料。用途或作用对象仍不明确，或者不同方向会做出明显不同的结果时，提示 DSH 主动提一个具体问题。通常问一个就够，开放问题可以直接打字回答。
 
-**只读工具永远不拦。** 读文件、搜索、抓文档、查类型 —— 这些本来就是 agent 用来消歧的手段，拦掉只会让它更蠢。
+| 你说 | DSH 怎么接 |
+| --- | --- |
+| 帮我做个插件 | 上文没交代用途时，问「你希望它帮你解决什么问题？」 |
+| 把首页优化一下 | 先看现有页面，仍分不清方向时问想改善外观还是速度 |
+| 看看这个，并附上一张图 | 先看附件 |
+| 把这个页面全部改蓝 | 对象和改法明确，可以继续 |
+| 等等 | 暂停后续工具调用，等待新的指示 |
 
-### 会被拦的动作
-
-```
-write · edit · pwsh · present · plugin_manager · spawn_teammate · subagent
-workflow · create_goal · update_goal · schedule_create · send_message
-……以及一切不在只读白名单里的工具
-```
-
-`ask_user_question` 永远放行 —— 而且一旦调用，本回合剩下的动作立刻全部解锁。
+闸门靠提示词让 DSH 主动问。默认模式下，明显缺少方向时还会拦下有副作用的工具调用。已经提出问题时，失败、跳过、超时和反复重试都不会自动放行。已知的危险 Shell 命令另行确认，本次答复仅供同一命令和工作目录使用一次。
 
 ## 安装
 
@@ -67,100 +64,30 @@ plugin_manager action=install_bundle target=/abs/path/to/dsh-clarify-gate
 
 ## 配置
 
-在 profile 的 `cordis.patch.yml` 里覆盖插件行：
+在当前 profile 中覆盖 bundle 的配置。
 
 ```yaml
 - id: clarify-gate
-  name: dsh-clarify-gate
   config:
-    mode: soft-guard        # off | soft | soft-guard | hard
-    maxBlocksPerTurn: 1
+    mode: soft-guard
     requireOnIrreversible: true
     promptSection: true
     sectionOrder: 917
-    bypassRegex: '直接做|别问了|你来定|你看着办|按你的想法'
 ```
 
-| 选项 | 默认 | 含义 |
-|---|---|---|
-| `mode` | `soft-guard` | `off` 不加载 · `soft` 只提示 · `soft-guard` 拦 `very-vague` · `hard` 连 `vague` 也拦 |
-| `maxBlocksPerTurn` | `1` | 每回合拦满 N 次后自动放行，插件的设计上不可能把会话锁死 |
-| `requireOnIrreversible` | `true` | 破坏性动作即使目标清楚也先确认落点 |
-| `sectionOrder` | `917` | 在组装后提示词中的位置 |
-| `bypassRegex` | 见上 | 命中任意一句，本会话立即解除闸门 |
+| 选项 | 默认 | 作用 |
+| --- | --- | --- |
+| `mode` | `soft-guard` | `off` 关闭，`soft` 只提示，`soft-guard` 拦截明显缺方向的改动，`hard` 也拦截可能有多个方向的改动 |
+| `requireOnIrreversible` | `true` | 对插件识别出的破坏性 Shell 命令逐次确认 |
+| `promptSection` | `true` | 注入主动澄清协议和本轮提示 |
+| `contextExemption` | `true` | 使用明确的前文、附件和编号引用 |
+| `bypassRegex` | 见源码 | 匹配整句，授权当前低风险选择。用途或对象仍不明时继续澄清 |
 
-## 判定逻辑
-
-`assess(text)` 是导出的纯函数：无状态、不调模型、可单测。
-
-**模糊信号**（各 +1）：只有指代（`这个`/`继续`）、有动词没宾语（`优化一下`）、范围爆炸（`全部`/`一键`）、只有情绪没有目标（`太丑了`）、15 字以内又没有任何上下文（+2）。
-
-**明确信号**（命中 −2）：路径、命令、标识符或版本号、明确的验收标准。
-
-### 上下文豁免
-
-短回复不等于含糊。三种情况直接绕过全部信号：
-
-- **answer-to-question** —— 上一轮刚问过用户，这一轮是回答
-- **numbered-pick** —— `改123`、`1和2`，引用 agent 刚列出的编号清单
-- **continuation** —— `继续`、`接着做`，但只在上一轮确实建立了明确任务时成立
-
-没有这三条，`继续` 会被永久拦住，而且闸门会在自己每次提问后反问用户 —— 那比不加还糟。
-
-### 动作级放行
-
-`pwsh` / `bash` 不再整体拉黑。一条命令只有在 `&&` / `||` / `;` 的**每一段**都匹配只读模式、且全文没有写操作或重定向时，才算只读：
-
-```
-git status · gh auth status · Get-ChildItem · cat · rg
-npm view X · node --version · whoami
-```
-
-被拦的：`rm`、`npm install`、`git push`、`Set-Content`、`> file`，以及 `git status && npm install`（一段有写操作就毒化整条链）。重定向判定前会先剥掉 `2>&1`，所以它不算写。
-
-| 输入 | 判定 | 原因 |
-|---|---|---|
-| `优化一下` | very-vague (3) | 有动词没宾语 |
-| `帮我搞个插件` | very-vague (2) | 无上下文、无验收 |
-| `把这个弄好看点` | very-vague (2) | 无上下文 |
-| `帮我改个 bug` | very-vague (2) | 无上下文 |
-| `git status` | clear (−2) | 命令 |
-| `跑一下 pnpm test` | clear (−2) | 命令 |
-| `把 C:\work\a.ts 第 10 行改成 return 1` | clear (−2) | 路径 |
-| `优化下 checkPrivilege() 的性能，验收标准是 p99 < 50ms` | clear (−2) | 标识符 + 验收 |
-
-设计文档里附了 15 条带标签的语料，当前版本 15/15 通过。
-
-## 它不做什么
-
-- **它不是内容过滤。** 只判断任务的**形状**，从不判断任务的**主题**。
-- **它不让 agent 变聪明。** 只阻止它对自己编造的方向一路做到底。
-- **它不替你提问。** 问题仍然由模型写 —— 闸门只强制它停下来问。
-
-## 路线图
-
-- [ ] 输入框下方的实时状态灯（当前是静态提示条）
-- [ ] UI 上的「直接做」按钮，直接置 bypass 标志
-- [ ] `/gate off|soft|hard|why` 斜杠命令
-- [ ] 用 `sessionProjections` 承载状态，重启后免重放
+旧版 `maxBlocksPerTurn` 配置可移除。重试不会因为次数用完而自动放行。危险 Shell 命令的识别按已知命令做，其他工具仍依赖 DSH 权限与明确确认。
 
 ## 测试
 
-```bash
-npm test
-```
-
-50 条断言，不用测试框架 —— 原生 `node:assert`。覆盖基础语料、三条上下文豁免、只读 shell 分类器（含复合命令与重定向）、以及生成的提问参数。
-
-## 已验证
-
-| 项 | 状态 |
-|---|---|
-| bundle 安装 | `application: applied`，无 warning |
-| L1 提示词注入 | 已确认出现在组装后的 system prompt 中 |
-| L3 硬门控 | **已实测** —— 开发过程中它拦下了 agent 自己的 `write` 调用 |
-| `assess()` + 分类器 | 50/50 断言（`npm test`） |
-| 前端提示条 | 已注册到 `conversation.composer.dock`；并非所有宿主版本都验证过渲染 |
+运行 `npm test`。测试覆盖日常短句、附件、DSH 事件顺序、有效答复、跳过与超时、暂停，以及按命令确认。
 
 ## 许可证
 

@@ -4,6 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![DSH bundle](https://img.shields.io/badge/DSH-bundle-1f6feb)](https://github.com/CXKUN688/dsh-clarify-gate)
+[![test](https://github.com/CXKUN688/dsh-clarify-gate/actions/workflows/test.yml/badge.svg)](https://github.com/CXKUN688/dsh-clarify-gate/actions/workflows/test.yml)
 
 [中文说明](./README.zh.md) · [Design notes](./docs/DESIGN.md)
 
@@ -23,25 +24,17 @@ The fix is narrower: **stop at the branch points where guessing costs more than 
 
 ## What it does
 
-Three layers, each one independent:
+DSH first reads the conversation, attachments, and available materials. If the purpose or target is still unclear, or reasonable interpretations would lead to substantially different results, the prompt asks DSH to raise a specific question before acting. One question is usually enough. Open-ended questions can take a typed answer.
 
-| Layer | Mechanism | Effect |
-|---|---|---|
-| **L1 Prompt** | `agent.ctx.systemPrompt.section('clarify-gate')` | A short protocol: five-element task check, what counts as clear, how to phrase a question |
-| **L2 Live state** | the same section, dynamic text | Appends `状态：待澄清 · 缺口：… · 剩余拦截额度 N` for the current session |
-| **L3 Hard gate** | `tools/pre-execute` waterfall | Returns `deny` for side-effecting calls while the goal is still vague — the deny reason is fed back to the model as the instruction to ask |
+| Request | Expected behavior |
+| --- | --- |
+| Build me a plugin | Ask what it should help with when the conversation gives no purpose |
+| Improve the homepage | Inspect it first, then ask about design or speed if the direction remains unclear |
+| Take a look at this, with an image attached | Inspect the image |
+| Make all of this page blue | Proceed with the stated target and change |
+| Wait | Pause further tool calls until the next instruction |
 
-**Read-only tools are never blocked.** Reading files, searching, fetching docs and inspecting types *are* how an agent disambiguates. Blocking those would just make it dumber.
-
-### What gets blocked
-
-```
-write · edit · pwsh · present · plugin_manager · spawn_teammate · subagent
-workflow · create_goal · update_goal · schedule_create · send_message
-…everything not on the read-only allowlist
-```
-
-`ask_user_question` is always allowed — and calling it immediately lifts the gate for the rest of the turn.
+The default gate permits read-only investigation and denies changes when the task clearly lacks direction. A failed, skipped, or timed-out question does not release the gate. Detected destructive shell commands have their own confirmation, valid for one attempt at the same command and working directory.
 
 ## Install
 
@@ -78,100 +71,30 @@ A directory install is a link, so edits to `index.js` need a DSH restart to load
 
 ## Configure
 
-Override the plugin row in the profile's `cordis.patch.yml`:
+Override the bundle row in the profile configuration.
 
 ```yaml
 - id: clarify-gate
-  name: dsh-clarify-gate
   config:
-    mode: soft-guard        # off | soft | soft-guard | hard
-    maxBlocksPerTurn: 1
+    mode: soft-guard
     requireOnIrreversible: true
     promptSection: true
     sectionOrder: 917
-    bypassRegex: '直接做|别问了|你来定|你看着办|按你的想法'
 ```
 
-| Option | Default | Meaning |
-|---|---|---|
-| `mode` | `soft-guard` | `off` unloads · `soft` prompt only · `soft-guard` blocks `very-vague` · `hard` blocks `vague` too |
-| `maxBlocksPerTurn` | `1` | After N denials in one turn the gate opens by itself — it can never deadlock a session |
-| `requireOnIrreversible` | `true` | Destructive actions confirm the landing point even when the goal is clear |
-| `sectionOrder` | `917` | Placement in the assembled prompt |
-| `bypassRegex` | see above | Saying any of these lifts the gate for the session |
+| Option | Default | Effect |
+| --- | --- | --- |
+| `mode` | `soft-guard` | `off` disables the plugin, `soft` gives prompt guidance only, `soft-guard` blocks changes when direction is missing, and `hard` also blocks changes when the direction may be ambiguous |
+| `requireOnIrreversible` | `true` | Ask for approval of each detected destructive shell command |
+| `promptSection` | `true` | Add clarification guidance and its current state to the prompt |
+| `contextExemption` | `true` | Use prior context, attachments, and numbered choices |
+| `bypassRegex` | See source | Match an entire message that delegates a low-risk choice for the current task |
 
-## How the judgment works
-
-`assess(text)` is an exported pure function — no state, no model call, unit-testable.
-
-**Vague signals** (+1 each): bare reference (`这个`, `继续`), verb with no object (`优化一下`), unbounded scope (`全部`, `一键`), emotion with no goal (`太丑了`), short text with no context (+2 under 15 chars).
-
-**Clear signals** (−2 each match): a path, a command, an identifier/version, or an explicit acceptance criterion.
-
-### Context exemptions
-
-Short replies are not automatically vague. Three cases bypass the signals entirely:
-
-- **answer-to-question** — the previous turn asked the user something, so this turn is the answer
-- **numbered-pick** — `改123`, `1和2`: a reference to a numbered list the agent just produced
-- **continuation** — `继续`, `接着做`, `go on`, but only when the previous turn established a clear task
-
-Without these, `继续` would be blocked forever, and the gate would interrogate you after every question it asked — worse than not having it at all.
-
-### Action-level allowlist
-
-`pwsh` and `bash` are not blanket-blocked. A command counts as read-only when **every segment** of a `&&` / `||` / `;` chain matches a read-only pattern and no write operation or redirect appears anywhere:
-
-```
-git status · gh auth status · Get-ChildItem · cat · rg
-npm view X · node --version · whoami
-```
-
-Blocked: `rm`, `npm install`, `git push`, `Set-Content`, `> file`, and `git status && npm install` (one write segment poisons the whole chain). `2>&1` is stripped before the redirect check, so it never reads as a write.
-
-| Input | Verdict | Why |
-|---|---|---|
-| `优化一下` | very-vague (3) | verb, no object |
-| `帮我搞个插件` | very-vague (2) | no context, no acceptance |
-| `把这个弄好看点` | very-vague (2) | no context |
-| `帮我改个 bug` | very-vague (2) | no context |
-| `git status` | clear (−2) | command |
-| `跑一下 pnpm test` | clear (−2) | command |
-| `把 C:\work\a.ts 第 10 行改成 return 1` | clear (−2) | path |
-| `优化下 checkPrivilege() 的性能，验收标准是 p99 < 50ms` | clear (−2) | identifier + acceptance |
-
-A 15-case labeled corpus ships in the design notes; the current build scores 15/15.
-
-## What it does not do
-
-- **It is not a content filter.** It judges task *shape*, never task *subject*.
-- **It does not make the agent smarter.** It only prevents it from committing to a direction it made up.
-- **It does not ask for you.** The model still authors the question — the gate only forces it to stop and ask.
-
-## Roadmap
-
-- [ ] Live status badge in the composer (`conversation.composer.dock` currently renders a static note)
-- [ ] `「直接做」` button that sets the bypass flag from the UI
-- [ ] `/gate off|soft|hard|why` slash command
-- [ ] `sessionProjections`-backed state so the gate survives restarts without refolding
+The legacy `maxBlocksPerTurn` setting can be removed. A retry cannot exhaust the gate. Destructive shell detection is heuristic and works alongside DSH permissions.
 
 ## Testing
 
-```bash
-npm test
-```
-
-50 assertions, no test framework — plain `node:assert`. Covers the base corpus, all three context exemptions, the read-only shell classifier (chains and redirects included), and the generated question payloads.
-
-## Verified
-
-| Item | Status |
-|---|---|
-| Bundle install | `application: applied`, no warnings |
-| L1 prompt injection | confirmed present in the assembled system prompt |
-| L3 hard gate | **observed live** — the gate denied the agent's own `write` call during development |
-| `assess()` + classifier | 50/50 assertions (`npm test`) |
-| Client badge | registered on `conversation.composer.dock`; rendering not verified in every host build |
+Run `npm test` for everyday messages, attachment handling, DSH event sequences, valid answers, skipped and timed-out questions, pausing, and command-specific approval.
 
 ## License
 

@@ -1,7 +1,7 @@
 {
   "name": "dsh-clarify-gate",
-  "version": "0.2.0",
-  "description": "Makes a DSH agent ask before guessing when the goal is ambiguous: a soft prompt protocol plus a hard tool gate that only blocks side-effecting actions.",
+  "version": "0.3.0",
+  "description": "Helps a DSH agent use context and ask focused questions before acting on unclear goals.",
   "type": "module",
   "license": "MIT",
   "author": "CXKUN688",
@@ -45,6 +45,7 @@
     "LICENSE",
     "README.md",
     "README.zh.md",
+    "CHANGELOG.md",
     "docs/DESIGN.md"
   ],
   "dsh": {

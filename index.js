@@ -6,15 +6,11 @@
  *   L2 实时状态     —— section 文本随闸门状态动态变化（待澄清 / 已放行）
  *   L3 工具硬门控   —— tools/pre-execute 拦截，deny 逼模型改道去问
  *
- * v0.2 三个修正：
- *   1. 按「动作」判定副作用，而不是按工具名 —— git status / ls / gh auth status 不再被误伤
- *   2. 上下文豁免 —— 延续指令、「我刚问过你在回答」、以及编号引用（改123）不算含糊
- *   3. 拦截时附带现成的提问参数 —— 模型直接照抄，不用临场编问题
+ * 先用上下文和只读信息缩小疑问。明显缺方向时限制写入，可能有多种解释时提示模型先问。
  */
 
 const DEFAULTS = {
   mode: 'soft-guard', // off | soft | soft-guard | hard
-  maxBlocksPerTurn: 1,
   promptSection: true,
   sectionOrder: 917,
   contextExemption: true,
@@ -35,12 +31,36 @@ const DEFAULTS = {
 }
 
 // ── 判定器 ─────────────────────────────────────────────────────────────────
+//
+// 优先识别明显缺少的信息。可能有多种解释的请求仍需要模型结合上下文判断。
 
-const RE_REF = /^(这个|那个|它|这些|那些|上面|刚才|前面|接着|继续|再)/
+/** ① 整句只有指代 / 只有延续词，没有任何对象 */
+const RE_PURE_REF =
+  /^(?:这个|那个|它|这些|那些|这里|那里|这块|那块|上面那个|刚才那个|继续|接着|然后|下一步)(?:呢|吧|啊|呗|呀|么)?[?？。!！~～\s]*$/
+
+/** ② 整句只有泛动作，没有对象 */
 const RE_BARE_VERB =
-  /^(搞|弄|处理|优化|改|看|看下|看看|整|调|修复|完善|升级|美化|重构)(一下|下|一|个|点|吧|呗)?[。.!！~～\s]*$/
-const RE_SCOPE_BOMB = /(全部|所有|整个|一键|批量|自动化|整个项目)/
-const RE_EMOTION = /(不行|太丑|难看|不对劲|感觉不对|有问题|不好看|好丑|怪怪的)/
+  /^(?:搞|弄|处理|优化|改|看|看下|看看|整|调|修复|完善|升级|美化|重构|加|删|换|查)(?:一下|下|一|点|个|吧|呗|啊|呢)?[?？。!！~～\s]*$/
+
+/** ③ 整句就是一句情绪，没说哪里不满意 */
+const RE_EMOTION_ONLY =
+  /^(?:(?:太|好|很|有点|挺|真)(?:丑|慢|大|小|多|少|乱|复杂|麻烦|难用))[了啦]?[?？。!！~～\s]*$|^(?:不行|不对|不对劲|有问题|难看|好丑)[了啦]?[?？。!！~～\s]*$/
+
+/** ④ 只有范围，没有优先级 */
+const RE_SCOPE_ONLY = /^(?:(?:全部|所有|整个|一键|批量|全|都)(?:项目|东西|文件|内容)?)+(?:自动化|搞定|处理|弄完)?[。!！]*$/
+const RE_UNSPECIFIED_PRODUCT = /^(?:请)?(?:(?:你)?(?:能不能|能|可以|可不可以)?帮我|我想(?:要)?)?(?:做|弄|搞|写|开发|整)(?:一个|个|一款|款)?(?:插件|工具|脚本|程序|应用|系统|网站|小程序)(?:好吗|可以吗|吧|呗|吗)?[?？。!！]*$/
+const RE_VAGUE_CHANGE = /^(?:请|帮我)?(?:把|给)?(?:这个|这里|首页|页面|这个页面|这份文档|报告|界面|样式)?(?:优化|完善|改好|美化|弄好看|弄漂亮|改好看)(?:一下|下|一点|点)?[?？。!！]*$/
+const RE_REQUEST_LOOK = /^(?:帮我|请)?(?:看一下|看下|看看)(?:这个|那个|这里)?[?？。!！]*$/
+const RE_PAUSE = /^(?:先)?(?:等等|等一下|暂停(?:一下)?|停一下|别做了|别做|别改了|算了|不用了|取消)[。!！]*$/
+const RE_UNDECIDED = /^(?:不知道|没想好|还没想好|没决定|还没决定|先不选|跳过)[。!！]*$/
+
+/** 出现任意一个，就说明用户已经说了「要做出什么」—— 不再拦截 */
+const RE_PRODUCT_NOUN =
+  /(工具|脚本|页面|网页|插件|功能|接口|文档|报告|图表|表格|清单|命令|配置|文件|代码|程序|服务|系统|模块|组件|测试|爬虫|机器人|小程序|网站|应用|项目|方案|计划|说明|模板|流程|规则|策略|设计|按钮|颜色|字体|布局|样式|图标|动画|提示|日志|数据|数据库|任务|问题|功能点)/
+
+/** 反馈 / 抱怨 / 评价：这类话不是任务，不需要五要素 */
+const RE_FEEDBACK =
+  /(不行|不对|不对劲|有问题|错了|太.{0,2}(丑|慢|大|小|多|少|复杂|乱|麻烦)|应该|而不是|咋|怎么回事|是不是|能不能|可不可以|建议|我觉得|感觉)/
 
 const RE_CLEAR_PATH =
   /[A-Za-z]:[\\/]|(?:^|\s)(?:\.{1,2}\/|\/[\w.-]+)|[\w.-]+\.(?:ts|tsx|js|jsx|json|py|go|rs|md|yml|yaml|css|html|sh)\b/
@@ -51,7 +71,7 @@ const RE_CLEAR_GOAL = /(验收|标准|要求|必须|不要|禁止|输出格式|�
 
 /** 「继续 / 接着 / 下一步」这类纯延续指令 */
 const RE_CONTINUATION =
-  /^(继续|接着|然后|下一步|往下|开始|go\s*on|continue)(做|下去|上)?(吧|啊|呢|呗|了)?[。.!！~～\s]*$/i
+  /^(继续|接着|然后|下一步|往下|再来一个|开始|go\s*on|continue)(做|下去|上)?(吧|啊|呢|呗|了)?[。.!！~～\s]*$/i
 
 /** 「改123 / 1 和 2 / 就选 2」这类对上一轮编号清单的引用 */
 const RE_NUMBERED_PICK =
@@ -61,7 +81,7 @@ const RE_NUMBERED_PICK =
  * 判定一条用户消息是否给出了方向。
  *
  * @param {string} text
- * @param {{ taskClear?: boolean, awaitingAnswer?: boolean, contextExemption?: boolean }} [options]
+ * @param {{ taskClear?: boolean, awaitingAnswer?: boolean, contextExemption?: boolean, hasAttachment?: boolean, hard?: boolean }} [options]
  *   taskClear      上一轮是否建立了明确任务
  *   awaitingAnswer 上一轮是否刚问过用户（本轮是回答）
  * @returns {{ level: 'clear'|'vague'|'very-vague', score: number, reasons: string[], exempt?: string }}
@@ -70,44 +90,70 @@ export function assess(text, options = {}) {
   const t = (text || '').trim()
   const exempt = options.contextExemption !== false
 
-  // 上下文豁免优先于一切信号：这几类「短句」在语义上并不含糊
+  // 0) 空消息不是任务
+  if (!t) return verdict('clear', 'empty')
+  if (RE_PAUSE.test(t)) return verdict('clear', 'pause')
+
+  // 1) 上下文豁免：延续指令、「改123」、对刚提出的问题的回答
   if (exempt) {
-    if (options.awaitingAnswer) {
-      return { level: 'clear', score: -3, reasons: [], exempt: 'answer-to-question' }
-    }
-    if (t.length <= 24 && RE_NUMBERED_PICK.test(t)) {
-      return { level: 'clear', score: -3, reasons: [], exempt: 'numbered-pick' }
-    }
+    if (options.awaitingAnswer) return verdict('clear', 'answer-to-question')
+    if (t.length <= 24 && RE_NUMBERED_PICK.test(t)) return verdict('clear', 'numbered-pick')
     if (options.taskClear && t.length <= 24 && RE_CONTINUATION.test(t)) {
-      return { level: 'clear', score: -3, reasons: [], exempt: 'continuation' }
+      return verdict('clear', 'continuation')
+    }
+    if (options.hasAttachment && (RE_REQUEST_LOOK.test(t) || RE_PURE_REF.test(t))) {
+      return verdict('clear', 'attachment')
+    }
+    if (options.taskClear && (RE_REQUEST_LOOK.test(t) || RE_PURE_REF.test(t))) {
+      return verdict('clear', 'context-reference')
     }
   }
 
-  if (!t) return { level: 'vague', score: 1, reasons: ['空消息'] }
-
-  const reasons = []
-  const hasClear =
-    RE_CLEAR_PATH.test(t) || RE_CLEAR_CMD.test(t) || RE_CLEAR_ID.test(t) || RE_CLEAR_GOAL.test(t)
-
-  let score = 0
-  const add = (w, why) => {
-    reasons.push(why)
-    score += w
+  // 2) 给了具体东西：路径 / 命令 / 标识符 / 验收词
+  if (
+    RE_CLEAR_PATH.test(t) ||
+    RE_CLEAR_CMD.test(t) ||
+    RE_CLEAR_ID.test(t) ||
+    RE_CLEAR_GOAL.test(t)
+  ) {
+    return verdict('clear', 'explicit-detail')
   }
 
-  if (RE_REF.test(t) && !hasClear) add(1, '只有指代没有对象')
-  if (RE_BARE_VERB.test(t)) add(1, '只有动词没有宾语')
-  if (RE_SCOPE_BOMB.test(t) && !hasClear) add(1, '范围过大且无优先级')
-  if (RE_EMOTION.test(t) && t.length <= 30) add(1, '只表达结论或不满，没给目标')
-  if (!hasClear) {
-    if (t.length <= 15) add(2, '缺少上下文与验收标准')
-    else if (t.length <= 25) add(1, '细节不足，需确认')
+  // 3) 缺少任务对象或用途时主动消歧。可能有多个改进方向时先判断上下文。
+  if (RE_UNSPECIFIED_PRODUCT.test(t)) {
+    return options.taskClear || options.hasAttachment ? hint('产物用途尚未明确') : blocked('产物用途尚未明确')
   }
-  if (hasClear) score -= 2
-  if (t.length > 60) score -= 1
+  if (RE_PURE_REF.test(t)) return blocked('只有指代，没有对象')
+  if (RE_BARE_VERB.test(t) || RE_REQUEST_LOOK.test(t)) return blocked('只有动作，没有对象')
+  if (RE_EMOTION_ONLY.test(t)) return blocked('只说了不满意，没说哪里')
+  if (RE_SCOPE_ONLY.test(t)) {
+    return blocked('只有范围，没有优先级')
+  }
+  if (RE_VAGUE_CHANGE.test(t)) return hint('改进方向可能不止一个')
 
-  const level = score >= 2 ? 'very-vague' : score >= 1 ? 'vague' : 'clear'
-  return { level, score, reasons }
+  // 4) 反馈 / 提问：不是任务，不需要五要素
+  if (RE_FEEDBACK.test(t)) return verdict('clear', 'feedback')
+  if (/[?？]\s*$/.test(t)) return verdict('clear', 'question')
+
+  // 5) 只有 hard 档才会去追很短又没有产物的句子
+  if (options.hard && t.length <= 10 && !RE_PRODUCT_NOUN.test(t)) {
+    return hint('太短，建议先确认一句')
+  }
+
+  // 6) 其余一律放行
+  return verdict('clear', 'default-allow')
+}
+
+function verdict(level, exempt, reasons = []) {
+  return { level, score: 0, reasons, exempt }
+}
+
+function blocked(why) {
+  return { level: 'very-vague', score: 2, reasons: [why] }
+}
+
+function hint(why) {
+  return { level: 'vague', score: 1, reasons: [why] }
 }
 
 // ── 动作级判定（修正 1） ────────────────────────────────────────────────────
@@ -122,19 +168,22 @@ const PW_WRITE = new RegExp(
     String.raw`\b(?:Set-Content|Out-File|Add-Content|New-Item|Remove-Item|Rename-Item|Move-Item|Copy-Item|Clear-Content|Set-ItemProperty)\b`,
     String.raw`\bcurl\b[^|]*\s(?:-X|--data|-d|-F|--upload-file)\b`,
     String.raw`\bInvoke-WebRequest\b[^|]*-Method\s*(?:Post|Put|Delete|Patch)`,
-    String.raw`(?<![0-9])(?<![&>])>(?!&)(?!\s*\$)`,
+    String.raw`>`,
   ].join('|'),
   'i',
 )
 
 const PW_READ = new RegExp(
   [
-    String.raw`^git\s+(?:status|log|diff|show|branch|remote|rev-parse|describe|ls-files|blame|shortlog)\b`,
-    String.raw`^gh\s+(?:auth\s+status|repo\s+view|repo\s+list|release\s+list|release\s+view|api|pr\s+view|pr\s+list|pr\s+diff|run\s+list|issue\s+view|issue\s+list|search|status|--version)\b`,
+    String.raw`^git\s+(?:status|log|diff|show|rev-parse|describe|ls-files|blame|shortlog|tag\s+--list)\b`,
+    String.raw`^git\s+(?:branch(?:\s+(?:-a|-r|--list|--show-current))?|remote(?:\s+(?:-v|--verbose))?)$`,
+    String.raw`^gh\s+(?:auth\s+status|repo\s+view|repo\s+list|release\s+list|release\s+view|pr\s+view|pr\s+list|pr\s+diff|run\s+list|issue\s+view|issue\s+list|search|status|--version)\b`,
+    String.raw`^(?:cd|Set-Location|pushd|popd)\b`,
     String.raw`^(?:ls|dir|Get-ChildItem|gci)\b`,
     String.raw`^(?:cat|type|Get-Content|gc|head|tail|more)\b`,
     String.raw`^(?:rg|grep|findstr|Select-String)\b`,
-    String.raw`^(?:whoami|where|which|Get-Command|Get-Item|Test-Path|Resolve-Path|Get-Location|pwd)\b`,
+    String.raw`^(?:Get-Command|Get-Item|Get-Date|Get-Location|Get-Process|Get-Help|Select-Object|Measure-Object)\b`,
+    String.raw`^(?:whoami|where|which|Test-Path|Resolve-Path|pwd|echo|Write-Output)\b`,
     String.raw`^(?:node|npm|pnpm|python|pip|git|gh|go|cargo|docker|kubectl|dotnet)\s+(?:-v|--version|view|info|outdated|why)\b`,
     String.raw`^npm\s+ls\b`,
     String.raw`^pnpm\s+list\b`,
@@ -143,7 +192,7 @@ const PW_READ = new RegExp(
 )
 
 const PW_DESTRUCTIVE =
-  /(?:^|[|;&\s])(?:rm|del|erase|rmdir|rd|format|truncate)\b|\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*[fd])/i
+  /(?:^|[|;&\s])(?:rm|del|erase|rmdir|rd|Remove-Item|ri|format|truncate)\b|\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*[fd])/i
 
 /**
  * 一条 shell 命令是否只读。
@@ -153,8 +202,8 @@ export function shellIsReadOnly(command) {
   if (!command || typeof command !== 'string') return false
   const cleaned = command.replace(/2>&1|>&2|2>\$null/gi, ' ').trim()
   if (!cleaned) return false
-  if (PW_WRITE.test(cleaned)) return false
-  const segments = cleaned.split(/&&|\|\||;/).map((s) => s.trim()).filter(Boolean)
+  if (PW_WRITE.test(cleaned) || /[`&{}]|\$\(/.test(cleaned.replaceAll('&&', ''))) return false
+  const segments = cleaned.split(/&&|\|\|?|[;\r\n]/).map((s) => s.trim()).filter(Boolean)
   if (!segments.length) return false
   return segments.every((seg) => PW_READ.test(seg))
 }
@@ -189,14 +238,15 @@ const TEMPLATES = {
     ],
   },
   bare: {
-    header: '确认动作',
-    ask: () => '要做具体哪一类？',
+    header: '确认对象',
+    ask: () => '你希望我看哪一部分，或者帮你改什么？',
     options: [
-      { label: '改现有实现（推荐）', description: '在已有代码上动刀' },
-      { label: '新写一份', description: '从零开始，与现有实现并存' },
-      { label: '只出方案不动代码', description: '先看思路再决定' },
+      { label: '先看并告诉我发现', description: '先给反馈' },
+      { label: '我补一句要改哪里', description: '根据你给的对象和方向继续' },
     ],
   },
+  purpose: { header: '确认用途', ask: () => '你希望它帮你解决什么问题？' },
+  direction: { header: '确认方向', ask: () => '你最希望改善哪一方面？' },
   scope: {
     header: '确认范围',
     ask: () => '先做哪一块？',
@@ -227,13 +277,13 @@ const TEMPLATES = {
 }
 
 const REASON_TO_TEMPLATE = {
-  '只有指代没有对象': 'ref',
-  '只有动词没有宾语': 'bare',
-  '范围过大且无优先级': 'scope',
-  '只表达结论或不满，没给目标': 'emotion',
-  '缺少上下文与验收标准': 'context',
-  '细节不足，需确认': 'context',
-  '空消息': 'context',
+  '只有指代，没有对象': 'ref',
+  '只有动作，没有对象': 'bare',
+  '只说了不满意，没说哪里': 'emotion',
+  '只有范围，没有优先级': 'scope',
+  '产物用途尚未明确': 'purpose',
+  '改进方向可能不止一个': 'direction',
+  '太短，建议先确认一句': 'context',
 }
 
 /** 按命中的缺口挑 1–2 个现成问题，输出可直接传给 ask_user_question 的参数 */
@@ -250,7 +300,7 @@ export function suggestQuestions(reasons, snippet) {
       id: `gate_${k}`,
       header: TEMPLATES[k].header,
       question: TEMPLATES[k].ask(s),
-      options: TEMPLATES[k].options,
+      ...(TEMPLATES[k].options && { options: TEMPLATES[k].options }),
     })),
   }
 }
@@ -258,40 +308,25 @@ export function suggestQuestions(reasons, snippet) {
 // ── 文案 ───────────────────────────────────────────────────────────────────
 
 const PROTOCOL = [
-  '## 澄清闸门（clarify-gate 运行时生效）',
-  '开工前做五要素检查：① 产物形态 ② 作用对象 ③ 验收标准 ④ 约束 ⑤ 可逆性。',
-  '· 只读侦察（读 / 搜 / 查文档 / 只读 shell）：直接做，侦察就是在消歧。',
-  '· 有副作用动作（写 / 跑命令 / 装包 / 改配置 / 发请求）：①或②缺失 → 先调 ask_user_question，禁止猜方向。',
-  '· 不可逆动作（删除 / 覆盖 / 部署 / 对外发布 / 产生费用）：先确认落点。',
-  '· 纯生成任务（文案 / 起名 / 翻译 / 片段）：用占位符推进。',
-  '· 被拦截时，拦截信息里已给出可直接使用的 ask_user_question 参数 —— 照抄，不要自己另编问题。',
-  '提问规格：一次 1–2 个问题，每题 2–4 个选项并标推荐项。',
-  '豁免：用户说过"直接做 / 别问了 / 你来定" → 立即执行。',
+  '## 澄清需求',
+  '· 先看对话、附件和已有材料，允许只读调查。用户的简短回复和指代应结合当前话题理解。',
+  '· 如果仍不知道用户想达成什么、要处理哪个对象，或几种合理理解会产生明显不同的结果，在动手前主动调用 ask_user_question。这个原则也适用于可撤回但返工大的任务。',
+  '· 默认只问一个会改变下一步的问题。已有具体选项时给 2–3 个，答案开放时允许自由输入。避免要求用户先给出完整需求。',
+  '· 用户只说要做一个插件、工具或脚本时，先单独问它要解决什么问题。用途明确之后，再考虑安装位置、实现形式和验收等细节。',
+  '· 有效答复前继续独立的只读工作，暂停依赖该答案的改动。跳过、超时、失败均不能替用户作出决定。',
+  '· 目标已经明确时直接继续。用户把次要选择交给你时，可说明采用的低风险默认做法。用户要求暂停时停止相关工作。',
+  '· 删除、覆盖原件、部署、对外发布或产生费用，需要对本次动作及目标取得明确确认。',
 ].join('\n')
 
-function denyText(name, gate, cfg) {
+function denyText(name, gate) {
   const payload = suggestQuestions(gate.reasons, gate.snippet)
   return [
     `[clarify-gate] 已拦截「${name}」：当前任务目标不明确，不允许先猜一个方向就开工。`,
     `判定缺口：${gate.reasons.join('；') || '未分类'}`,
-    gate.lastText ? `用户原话：「${gate.lastText}」` : '',
-    '',
-    '下一步只能做一件事：调用 ask_user_question。参数已经给你了，直接传，不要自己另编：',
-    JSON.stringify(payload),
+    gate.question ? '已有问题等待回答。需要该答案的改动暂缓，避免重复提问。' : '先使用上下文和只读材料，仍不明确时主动调用 ask_user_question。围绕下面列出的首要缺口提一个问题：',
+    gate.question ? '' : JSON.stringify(payload),
     '',
     '只读工具不受限制（read / glob / grep / web / 只读 shell 命令），可以先补齐信息再问。',
-    `本回合拦截额度 ${gate.blocks}/${cfg.maxBlocksPerTurn}，用完自动放行。`,
-  ]
-    .filter(Boolean)
-    .join('\n')
-}
-
-function irreversibleText(name, gate) {
-  return [
-    `[clarify-gate] 已拦截「${name}」：这是不可逆动作。`,
-    gate.lastText ? `用户原话：「${gate.lastText}」` : '',
-    '执行前必须确认落点：要删/覆盖哪个路径，是否有备份，失败了怎么回滚。',
-    '用 ask_user_question 问清落点后再执行；本会话不会再次拦截同一类动作。',
   ]
     .filter(Boolean)
     .join('\n')
@@ -307,28 +342,28 @@ export function apply(ctx, config = {}) {
 
   let bypassRe
   try {
-    bypassRe = new RegExp(cfg.bypassRegex)
+    bypassRe = new RegExp(`^(?:${cfg.bypassRegex})[。!！]*$`)
   } catch {
-    bypassRe = new RegExp(DEFAULTS.bypassRegex)
+    bypassRe = new RegExp(`^(?:${DEFAULTS.bypassRegex})[。!！]*$`)
   }
 
   /** @type {Map<string, any>} */
   const gates = new Map()
+  let nextConfirmation = 0
 
   function gateOf(id) {
     let g = gates.get(id)
     if (!g) {
       g = {
         armed: false,
-        cleared: false,
-        bypass: false,
-        blocks: 0,
         reasons: [],
-        lastText: '',
         snippet: '',
-        taskClear: false,       // 上一轮建立了明确任务
-        awaitingAnswer: false,  // 上一轮刚问过用户
-        destructiveAcked: false,
+        seenMessages: new Set(),
+        taskClear: false,
+        paused: false,
+        question: null,
+        action: null,
+        cwd: null,
       }
       gates.set(id, g)
     }
@@ -338,13 +373,12 @@ export function apply(ctx, config = {}) {
   function sectionText(id) {
     const g = gates.get(id)
     if (!g) return PROTOCOL
-    if (g.bypass) return `${PROTOCOL}\n[clarify-gate] 本会话已放行：用户授权自行决定方向，直接执行。`
-    if (!g.armed) return PROTOCOL
-    const left = Math.max(0, cfg.maxBlocksPerTurn - g.blocks)
-    return (
-      `${PROTOCOL}\n[clarify-gate] 状态：待澄清 · 缺口：${g.reasons.join('；') || '未分类'} · ` +
-      `本回合剩余拦截额度 ${left}`
-    )
+    if (g.paused) return `${PROTOCOL}\n[clarify-gate] 用户已要求暂停或结束，停止相关工作并简要说明进度。`
+    if (g.question) return `${PROTOCOL}\n[clarify-gate] 等待已提出的问题得到有效答复，依赖该答复的工作先暂停。`
+    if (!g.reasons.length) return PROTOCOL
+    const status = g.armed ? '待澄清' : '请结合上下文判断是否需要澄清'
+    const example = JSON.stringify(suggestQuestions(g.reasons, g.snippet))
+    return `${PROTOCOL}\n[clarify-gate] 状态：${status} · 缺口：${g.reasons.join('；')} · 可调整的提问示例：${example}`
   }
 
   function attach(agent) {
@@ -385,58 +419,116 @@ export function apply(ctx, config = {}) {
     if (id) gates.delete(id)
   })
 
-  // L2：状态推进
-  ctx.on('session/event', (session, event) => {
-    if (!session || !event) return
-    const g = gateOf(session.id)
-
-    if (event.type === 'turn/start') {
-      g.cleared = false
-      g.blocks = 0
+  function settleQuestion(g, callId, value, failed = false) {
+    const question = g.question
+    if (!question || question.callId !== callId) return
+    if (!failed && value?.pending) return
+    g.question = null
+    if (failed || !Array.isArray(value?.answers) || !question.ids.length) return
+    if (question.actionId) {
+      if (g.action?.id === question.actionId) {
+        g.action.approved = value.answers.some(answer => answer?.id === question.actionId &&
+          answer.selected?.length === 1 && answer.selected[0] === '确认执行')
+      }
       return
     }
+    if (question.ids.every(id => value.answers.some(answer => answer?.id === id && hasAnswer(answer)))) {
+      g.armed = false
+      g.reasons = []
+      g.taskClear = true
+    }
+  }
 
-    if (event.type === 'user/message') {
-      const msg = event.data
-      if (msg && msg.source && msg.source.kind && msg.source.kind !== 'user') return
-      const text = textOf(msg)
-      if (!text) return
+  function receive(g, message) {
+    const kind = message?.source?.kind
+    if (!message || (kind && kind !== 'user' && kind !== 'user-question-reply')) return
+    const identity = message.id ?? message
+    if (g.seenMessages.has(identity)) return
+    g.seenMessages.add(identity)
+    if (g.seenMessages.size > 64) g.seenMessages.delete(g.seenMessages.values().next().value)
 
-      if (bypassRe.test(text)) {
-        g.bypass = true
+    const text = textOf(message)
+    if (kind === 'user-question-reply') {
+      settleQuestion(g, message.source.callId, parseResult(text))
+      return
+    }
+    const hasAttachment = Array.isArray(message.content) && message.content.some(block => block && block.type !== 'text')
+    if (!text && !hasAttachment) return
+    g.action = null
+    if (g.question?.actionId) g.question = null
+    if (RE_PAUSE.test(text)) {
+      g.paused = true
+      g.taskClear = false
+      g.question = null
+      g.armed = false
+      g.reasons = []
+      return
+    }
+    if (g.reasons.length && RE_UNDECIDED.test(text)) return
+    if (bypassRe.test(text) || /^(?:都行|随便|都可以)[。!！]*$/.test(text)) {
+      if (g.armed && !g.taskClear) return
+      if (g.reasons.length) {
         g.armed = false
         g.reasons = []
-        g.awaitingAnswer = false
+        g.question = null
         return
       }
+    }
 
-      const verdict = assess(text, {
-        taskClear: g.taskClear,
-        awaitingAnswer: g.awaitingAnswer,
-        contextExemption: cfg.contextExemption,
-      })
+    const result = assess(text, {
+      taskClear: g.taskClear,
+      contextExemption: cfg.contextExemption,
+      hasAttachment,
+      hard: cfg.mode === 'hard',
+    })
 
-      g.lastText = text.slice(0, 240)
-      g.snippet = text.trim().slice(0, 20)
-      g.reasons = verdict.reasons
-      g.awaitingAnswer = false
+    g.paused = false
+    g.snippet = text.slice(0, 20)
+    g.reasons = result.reasons
+    g.question = null
+    g.armed = result.level === 'very-vague' || (cfg.mode === 'hard' && result.level === 'vague')
+    g.taskClear = result.level === 'clear' && !['question', 'feedback'].includes(result.exempt)
+  }
 
-      if (verdict.level === 'clear') {
-        // 明确任务 → 记住，供下一轮「继续」豁免
-        g.taskClear = true
-        g.armed = false
-      } else {
-        g.taskClear = false
-        g.armed = cfg.mode === 'hard' ? true : verdict.level === 'very-vague'
+  // 宿主先领取消息，再组装提示词。pre-step 和消息事件用于替代入口。
+  ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    if (agent?.id) receive(gateOf(agent.id), message)
+  }, { global: true })
+  ctx.on('agent/pre-step', async (payload, next) => {
+    if (payload?.agent?.id && Array.isArray(payload.messages)) {
+      const g = gateOf(payload.agent.id)
+      for (const message of payload.messages) {
+        if (message?.role === 'user') receive(g, message)
       }
-      return
     }
-
-    if (event.type === 'tool/call' && event.data && event.data.name === 'ask_user_question') {
-      g.cleared = true
-      g.awaitingAnswer = true
-    }
+    return next()
   })
+
+  ctx.on('session/event', (session, event) => {
+    if (!session?.id || !event) return
+    const g = gateOf(session.id)
+    if (event.type === 'user/message') {
+      receive(g, event.data)
+    } else if (event.type === 'tool/call' && event.data?.name === 'ask_user_question') {
+      const questions = normalizeArgs(event.data.arguments)?.questions
+      if (Array.isArray(questions) && typeof event.data.callId === 'string') {
+        const action = g.action
+        const ids = questions.map(item => item?.id).filter(id => typeof id === 'string')
+        const actionId = action && questions.some(item => item?.id === action.id && item.question === action.prompt) ? action.id : null
+        if (actionId || g.reasons.length) g.question = { callId: event.data.callId, ids, actionId }
+      }
+    } else if (event.type === 'tool/result') {
+      const result = event.data?.message
+      if (result) settleQuestion(g, result.toolCallId, parseResult(textOf(result)), result.isError || Boolean(event.data.error))
+    } else if (event.type === 'turn/end' && event.data?.reason?.kind === 'aborted') {
+      g.question = null
+      g.action = null
+    } else if (event.type === 'working-directory/change') {
+      g.cwd = event.data?.cwd ?? null
+      g.action = null
+      if (g.question?.actionId) g.question = null
+    }
+  }, { global: true })
 
   // L3：硬门控
   ctx.on('tools/pre-execute', async (exec, next) => {
@@ -444,35 +536,40 @@ export function apply(ctx, config = {}) {
     if (typeof name !== 'string') return next()
 
     const sessionId = exec.agent && exec.agent.id
-    const g = sessionId ? gates.get(sessionId) : undefined
+    const g = sessionId ? gateOf(sessionId) : undefined
     const args = normalizeArgs(exec.arguments)
 
-    // 提问本身永远放行，并解除本回合的闸门
-    if (name === 'ask_user_question') {
-      if (g) {
-        g.cleared = true
-        g.awaitingAnswer = true
-      }
+    if (name === 'ask_user_question' || cfg.mode === 'soft' || !g) return next()
+    if (g.paused) return { kind: 'deny', reason: '[clarify-gate] 用户已要求暂停，等待新的指示。' }
+
+    const needsConfirmation = cfg.requireOnIrreversible && isDestructiveCall(name, args)
+    if (g.armed && (needsConfirmation || !isReadOnlyCall(name, args, cfg))) {
+      return { kind: 'deny', reason: denyText(name, g) }
+    }
+    if (!needsConfirmation) return next()
+
+    const command = args.command.trim()
+    const workdir = args.workdir || g.cwd || '当前工作目录'
+    const key = JSON.stringify([name, g.cwd, workdir, command])
+    if (g.action?.key === key && g.action.approved) {
+      g.action = null
       return next()
     }
-
-    if (cfg.mode === 'soft') return next()
-    if (!g || g.bypass) return next()
-
-    // 修正 1：只读动作（含只读 shell）直接放行，与目标是否明确无关
-    if (isReadOnlyCall(name, args, cfg)) return next()
-
-    // 不可逆动作：即使目标明确，落点也要确认一次（每会话一次）
-    if (cfg.requireOnIrreversible && !g.destructiveAcked && isDestructiveCall(name, args)) {
-      g.destructiveAcked = true
-      return { kind: 'deny', reason: irreversibleText(name, g) }
+    if (g.action?.key !== key) {
+      const id = `gate_action_${++nextConfirmation}`
+      g.action = { id, key, prompt: `确认在「${workdir}」执行以下命令吗？\n${command}`, approved: false }
+      if (g.question?.actionId) g.question = null
     }
-
-    if (!g.armed || g.cleared) return next()
-    if (g.blocks >= cfg.maxBlocksPerTurn) return next()
-
-    g.blocks += 1
-    return { kind: 'deny', reason: denyText(name, g, cfg) }
+    const questions = [{
+      id: g.action.id,
+      header: '确认执行',
+      question: g.action.prompt,
+      options: [{ label: '暂不执行' }, { label: '确认执行' }],
+    }]
+    return { kind: 'deny', reason: [
+      '[clarify-gate] 这条命令可能造成不可逆的改动。调用 ask_user_question 原样确认本次命令，收到「确认执行」后才可重试。',
+      JSON.stringify({ questions }),
+    ].join('\n') }
   })
 }
 
@@ -492,8 +589,21 @@ function normalizeArgs(raw) {
 
 function isDestructiveCall(name, args) {
   if (name !== 'pwsh' && name !== 'bash') return false
-  const command = args && args.command
+  const command = args?.command
   return typeof command === 'string' && isDestructiveCommand(command)
+}
+
+function parseResult(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+function hasAnswer(answer) {
+  return (Array.isArray(answer.selected) && answer.selected.some(value => typeof value === 'string' && value.trim())) ||
+    (typeof answer.custom === 'string' && Boolean(answer.custom.trim()) && !RE_UNDECIDED.test(answer.custom.trim()))
 }
 
 function textOf(message) {
